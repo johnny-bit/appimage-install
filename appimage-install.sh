@@ -101,26 +101,91 @@ resolve_icon_path() {
   esac
 }
 
-# Icon= value from a root .desktop, then usr/share/applications/*.desktop.
-desktop_icon_name() {
-  local d="$1" desktop icon
+# AppDir spec: root .desktop first, then */share/applications/*.desktop.
+find_embedded_desktop() {
+  local d="$1" desktop resolved
   desktop="$(find "$d" -maxdepth 1 -name '*.desktop' \( -type f -o -type l \) 2>/dev/null \
     | sort | head -n1 || true)"
   if [[ -n "$desktop" ]]; then
-    icon="$(grep -m1 '^Icon=' "$desktop" 2>/dev/null | cut -d= -f2- | tr -d '\r')"
-    if [[ -n "$icon" && "$icon" != "application-x-executable" ]]; then
-      printf '%s' "$icon"
-      return
-    fi
+    resolved="$(readlink -f "$desktop" 2>/dev/null || true)"
+    [[ -n "$resolved" && -f "$resolved" ]] && printf '%s' "$resolved" && return
   fi
   desktop="$(find "$d" \( -path '*/usr/share/applications/*.desktop' -o -path '*/share/applications/*.desktop' \) \
     \( -type f -o -type l \) 2>/dev/null | sort | head -n1 || true)"
   if [[ -n "$desktop" ]]; then
-    icon="$(grep -m1 '^Icon=' "$desktop" 2>/dev/null | cut -d= -f2- | tr -d '\r')"
-    if [[ -n "$icon" && "$icon" != "application-x-executable" ]]; then
-      printf '%s' "$icon"
-    fi
+    resolved="$(readlink -f "$desktop" 2>/dev/null || true)"
+    [[ -n "$resolved" && -f "$resolved" ]] && printf '%s' "$resolved"
   fi
+}
+
+desktop_field() {
+  local file="$1" key="$2"
+  grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- | tr -d '\r'
+}
+
+is_valid_embedded_desktop() {
+  local file="$1" type name exec
+  [[ -f "$file" ]] || return 1
+  grep -q '^\[Desktop Entry\]' "$file" 2>/dev/null || return 1
+  type="$(desktop_field "$file" Type)"
+  name="$(desktop_field "$file" Name)"
+  exec="$(desktop_field "$file" Exec)"
+  [[ "${type,,}" == "application" ]] || return 1
+  [[ -n "$name" && -n "$exec" ]]
+}
+
+# Icon= value from the embedded .desktop file.
+desktop_icon_name() {
+  local d="$1" desktop icon
+  desktop="$(find_embedded_desktop "$d")"
+  [[ -n "$desktop" ]] || return 0
+  icon="$(desktop_field "$desktop" Icon)"
+  if [[ -n "$icon" && "$icon" != "application-x-executable" ]]; then
+    printf '%s' "$icon"
+  fi
+}
+
+# Preserve %F / %U / etc. from the AppDir Exec=AppRun line.
+build_exec_line() {
+  local dest_appimage="$1" original_exec="${2:-}" args=""
+  if [[ "$original_exec" =~ ^AppRun(.*)$ ]]; then
+    args="${BASH_REMATCH[1]}"
+  fi
+  if [[ -n "$APPIMAGE_EXEC" ]]; then
+    printf '%s "%s"%s' "$APPIMAGE_EXEC" "$dest_appimage" "$args"
+  else
+    printf '"%s"%s' "$dest_appimage" "$args"
+  fi
+}
+
+write_desktop_from_template() {
+  local src="$1" dest="$2" exec_line="$3" icon_path="$4"
+  local line had_icon=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      Exec=*) printf 'Exec=%s\n' "$exec_line" ;;
+      Icon=*) printf 'Icon=%s\n' "$icon_path"; had_icon=1 ;;
+      *)      printf '%s\n' "$line" ;;
+    esac
+  done < "$src" > "$dest"
+  if (( ! had_icon )); then
+    printf 'Icon=%s\n' "$icon_path" >> "$dest"
+  fi
+}
+
+write_desktop_fallback() {
+  local dest="$1" display_name="$2" exec_line="$3" icon_path="$4"
+  cat > "$dest" <<EOF
+[Desktop Entry]
+Name=${display_name}
+Exec=${exec_line}
+Icon=${icon_path}
+Type=Application
+Categories=Utility;
+Terminal=false
+StartupNotify=true
+EOF
 }
 
 # AppDir root icon file for a logical Icon= name (no extension per XDG spec).
@@ -385,14 +450,24 @@ main() {
 
   check_dependencies
 
-  # --- Derive a clean default name from the filename ---
-  local filename stem default_name display_name file_id
+  # --- Extract payload early for embedded .desktop + icon metadata ---
+  local filename stem default_name display_name file_id embedded_desktop=""
   filename="$(basename "$appimage")"
   stem="${filename%%.*}"                       # drop extension(s): foo.AppImage → foo
-  default_name="$(clean_display_name "$stem")" # strip version/arch: FooBar_0.1_amd64 → FooBar
+  default_name="$(clean_display_name "$stem")" # fallback when no embedded .desktop
 
-  # --- Prompt for display name — using prompt_value to avoid subshell issues ---
-  prompt_value display_name "Application name (for system menus)" "$default_name"
+  log "Reading AppImage metadata..."
+  TMPWORK="$(make_tmpdir)"
+  extract_appimage_payload "$appimage" "$TMPWORK"
+  embedded_desktop="$(find_embedded_desktop "$TMPWORK")"
+  if [[ -n "$embedded_desktop" ]] && is_valid_embedded_desktop "$embedded_desktop"; then
+    default_name="$(desktop_field "$embedded_desktop" Name)"
+  else
+    embedded_desktop=""
+  fi
+
+  # --- Prompt for display name — default from embedded .desktop or filename ---
+  prompt_value display_name "Application name (for install paths)" "$default_name"
   [[ -z "$display_name" ]] && display_name="$default_name"
 
   file_id="$(sanitize_id "$display_name")"
@@ -406,6 +481,11 @@ main() {
   log "ID       : ${file_id}"
   log "AppImage : ${dest_appimage}"
   log "Desktop  : ${desktop_file}"
+  if [[ -n "$embedded_desktop" ]]; then
+    log "Source   : embedded .desktop"
+  else
+    warn "No embedded .desktop — will generate a minimal launcher."
+  fi
   printf '\n'
 
   mkdir -p "$APPDIR" "$ICONDIR" "$DESTDIR"
@@ -434,11 +514,9 @@ main() {
 
   [[ ! -x "$dest_appimage" ]] && chmod +x "$dest_appimage"
 
-  # --- Extract icon ---
+  # --- Extract icon (payload already in TMPWORK) ---
   local icon_path="${file_id}"
   log "Extracting icon from AppImage..."
-  TMPWORK="$(make_tmpdir)"
-  extract_appimage_payload "$dest_appimage" "$TMPWORK"
 
   local found_icon
   found_icon="$(find_icon_in_payload "$TMPWORK")"
@@ -452,26 +530,20 @@ main() {
     warn "No icon found — using name as icon fallback."
   fi
 
-  # --- Build Exec line ---
-  local exec_line
-  if [[ -n "$APPIMAGE_EXEC" ]]; then
-    exec_line="${APPIMAGE_EXEC} \"${dest_appimage}\""
-  else
-    exec_line="\"${dest_appimage}\""
+  # --- Write .desktop from embedded file or fallback template ---
+  local exec_line original_exec=""
+  if [[ -n "$embedded_desktop" ]]; then
+    original_exec="$(desktop_field "$embedded_desktop" Exec)"
   fi
+  exec_line="$(build_exec_line "$dest_appimage" "$original_exec")"
 
-  # --- Write .desktop ---
-  cat > "$desktop_file" <<EOF
-[Desktop Entry]
-Name=${display_name}
-Exec=${exec_line}
-Icon=${icon_path}
-Type=Application
-Categories=Utility;
-Terminal=false
-StartupNotify=true
-EOF
-  success ".desktop created: ${desktop_file}"
+  if [[ -n "$embedded_desktop" ]]; then
+    write_desktop_from_template "$embedded_desktop" "$desktop_file" "$exec_line" "$icon_path"
+    success ".desktop created from AppImage metadata: ${desktop_file}"
+  else
+    write_desktop_fallback "$desktop_file" "$display_name" "$exec_line" "$icon_path"
+    success ".desktop created: ${desktop_file}"
+  fi
 
   # --- Optionally edit .desktop ---
   printf '\n'
