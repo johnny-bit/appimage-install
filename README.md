@@ -14,14 +14,14 @@ integration (application menus, launchers, etc).
 - Sets executable permissions
 - Extracts the app icon (if found)
 - Creates a `.desktop` file for menu integration
-- Auto-detects whether `appimage-run` is needed (NixOS and similar systems)
+- Uses `appimage-run` on NixOS only; direct `Exec=` on standard FHS distros
 - OS-aware install hints when optional dependencies are missing
 
 ## Requirements
 
 - `bash`
 - `7z` or `bsdtar` — for icon extraction (optional but recommended)
-- `appimage-run` — auto-detected; required on NixOS and systems without a standard dynamic linker
+- `appimage-run` — required on NixOS only (bundled when installed via the Nix flake)
 
 ## Installation
 
@@ -101,6 +101,11 @@ Install dependencies for icon extraction (optional):
 ```bash
 appimage-install /path/to/your-app.AppImage
 ```
+
+On NixOS the generated `.desktop` file uses `appimage-run` automatically. On
+other distributions it points `Exec=` at the AppImage directly. Override with
+`APPIMAGE_EXEC` if needed (`APPIMAGE_EXEC=appimage-run` to force the wrapper,
+`APPIMAGE_EXEC=` to force direct execution).
 
 You will be prompted for the display name (pre-filled with a cleaned-up version
 of the filename), and optionally to open the `.desktop` file in your editor.

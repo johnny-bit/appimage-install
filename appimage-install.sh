@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # appimage-install: Install an AppImage into ~/.local with desktop entry + icon extraction.
-# Requires: p7zip (7z) or bsdtar. Optional: appimage-run, update-desktop-database.
+# Requires: p7zip (7z) or bsdtar. Optional: appimage-run (NixOS only), update-desktop-database.
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
@@ -358,30 +358,27 @@ detect_extractor() {
   printf ''
 }
 
-# Detects whether appimage-run is needed on this system.
+is_nixos() {
+  [[ -f /etc/os-release ]] && grep -qi '^ID=nixos' /etc/os-release
+}
+
+# appimage-run is an FHS wrapper for NixOS. Everywhere else, AppImages run
+# directly (Type 2 runtimes are static-pie and do not need a system ld-linux).
+# Override: APPIMAGE_EXEC=wrapper to force, APPIMAGE_EXEC= to opt out.
 needs_appimage_run() {
-  # Explicitly set to empty → user opted out
   if [[ "${APPIMAGE_EXEC:-UNSET}" == "" ]]; then
     return 1
   fi
-  # Explicitly set to a value → honor it
   if [[ "${APPIMAGE_EXEC:-UNSET}" != "UNSET" ]]; then
     return 0
   fi
-  # Auto-detect: NixOS
-  if [[ -f /etc/os-release ]] && grep -qi 'nixos' /etc/os-release; then
-    return 0
-  fi
-  # Auto-detect: missing dynamic linker (immutable/container systems)
-  local ld
-  ld=$(find /lib /lib64 -maxdepth 1 -name 'ld-linux*' 2>/dev/null | head -n1 || true)
-  [[ -z "$ld" ]]
+  is_nixos
 }
 
 check_dependencies() {
   local missing_critical=() missing_optional=()
 
-  # --- appimage-run (conditional) ---
+  # --- appimage-run (NixOS only, unless APPIMAGE_EXEC overrides) ---
   if needs_appimage_run; then
     APPIMAGE_EXEC="${APPIMAGE_EXEC:-appimage-run}"
     if ! have_cmd "$APPIMAGE_EXEC"; then
@@ -401,7 +398,11 @@ check_dependencies() {
     printf '\n'
     error "Missing required dependency: appimage-run"
     printf '\n'
-    warn  "On this system, AppImages cannot run without appimage-run."
+    if is_nixos; then
+      warn  "NixOS has no FHS layout; AppImages need appimage-run (or programs.appimage)."
+    else
+      warn  "APPIMAGE_EXEC is set to '${APPIMAGE_EXEC}' but that command was not found."
+    fi
     warn  "Install it with:"
     printf '\n'
     install_hint "appimage-run" "appimage-run" "appimage-run" "appimage-run" | while IFS= read -r line; do
@@ -409,7 +410,8 @@ check_dependencies() {
     done
     printf '\n'
     if prompt_yn "Continue anyway and fix Exec= manually later? [y/N]"; then
-      warn "Proceeding. Remember to fix Exec= in the generated .desktop file."
+      warn "Proceeding. The generated .desktop will use direct Exec= (may not work on NixOS)."
+      APPIMAGE_EXEC=""
     else
       exit 1
     fi
@@ -449,6 +451,11 @@ main() {
   printf '%s\n\n' "──────────────────"
 
   check_dependencies
+  if [[ -n "$APPIMAGE_EXEC" ]]; then
+    log "Launcher : ${APPIMAGE_EXEC}"
+  else
+    log "Launcher : direct AppImage path"
+  fi
 
   # --- Extract payload early for embedded .desktop + icon metadata ---
   local filename stem default_name display_name file_id embedded_desktop=""

@@ -20,13 +20,10 @@
             appimage-run
             p7zip
           ];
-          # Pin appimage-run to the Nix store path so it's always found,
-          # even if the user's PATH doesn't include it.
-          # The script respects APPIMAGE_EXEC when set, and auto-detects otherwise.
-          text = ''
-            export APPIMAGE_EXEC="${pkgs.appimage-run}/bin/appimage-run"
-            ${builtins.readFile scriptPath}
-          '';
+          # appimage-run is on PATH for NixOS; the script auto-detects NixOS and
+          # uses it. On other distros (e.g. when nix run is used on Gentoo), the
+          # script runs AppImages directly without forcing a wrapper.
+          text = builtins.readFile scriptPath;
         };
       in {
         packages.default = appimage-install;
